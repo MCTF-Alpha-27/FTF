@@ -11,7 +11,14 @@ from time import sleep
 from colorama import Fore, init
 from collections import OrderedDict
 from natsort import natsorted
-from libs.Common.config import ftfpath, client_id, access_token, open_id
+from libs.Common.config import (
+    ACCESS_TOKEN_WARNING_DAYS,
+    access_token,
+    access_token_expiry,
+    client_id,
+    ftfpath,
+    open_id,
+)
 from libs.Common.exceptions import AdminMode, CommandLineExit
 from libs.Common.functions import log, choice, display_width, pad
 
@@ -146,21 +153,12 @@ class FTFCmd(Cmd):
         half_length = len(doc.paragraphs) // 2
         for paragraph in doc.paragraphs:
             line += 1
-            if paragraph.text == "跨月" or paragraph.text == "跨年":
+            if paragraph.text.strip() in ("跨月", "跨年"):
                 if not first_month_span:
                     first_month_span = line
                 elif not second_month_span:
                     second_month_span = line
-                else:
-                    print(
-                        f"{self.color}在{document_friendly_name}中发现两个以上的跨月或跨年事件，请检查文档"
-                    )
-                    log(
-                        f"在{document_friendly_name}中发现两个以上的跨月或跨年事件，请检查文档",
-                        "warning",
-                        logfile_only=True,
-                    )
-                    return count
+                # 超过两个跨月/跨年事件由 check 命令检查
         line = 0
         for paragraph in doc.paragraphs:
             line += 1
@@ -1434,10 +1432,133 @@ class FTFCmd(Cmd):
             irregularity_count += 1
         return irregularity_count
 
+    def _check_cross_span(
+        self, paragraphs: List[Paragraph], year: str, month: str
+    ) -> int:
+        """检查事件记录中的跨月/跨年事件标记"""
+        half = len(paragraphs) // 2
+        spans = [
+            (index, paragraph.text.strip(), index <= half)
+            for index, paragraph in enumerate(paragraphs, 1)
+            if paragraph.text.strip() in ("跨月", "跨年")
+        ]
+        irregularity_count = 0
+        if len(spans) > 2:
+            message = (
+                f"{year}年{month}月事件记录文档: "
+                f"发现超过两个跨月或跨年事件（共{len(spans)}个），请更正"
+            )
+            print(f"{self.color}{message}")
+            log(message, "info", logfile_only=True)
+            irregularity_count += 1
+        for index, text, first_half in spans:
+            if text != "跨年":
+                continue
+            if month not in ("1", "12"):
+                message = (
+                    f"{year}年{month}月事件记录文档第{index}个段落: "
+                    "跨年事件只能出现在1月或12月的事件记录文档中，请更正"
+                )
+            elif month == "1" and not first_half:
+                message = (
+                    f"{year}年{month}月事件记录文档第{index}个段落: "
+                    "1月的跨年事件应记录在文档前半部分，请更正"
+                )
+            elif month == "12" and first_half:
+                message = (
+                    f"{year}年{month}月事件记录文档第{index}个段落: "
+                    "12月的跨年事件应记录在文档后半部分，请更正"
+                )
+            else:
+                continue
+            print(f"{self.color}{message}")
+            log(message, "info", logfile_only=True)
+            irregularity_count += 1
+        return irregularity_count
+
+    def _month_cross_spans(self, year: str, month: str) -> dict | None:
+        """读取某月事件记录文档中跨月/跨年事件的分布"""
+        path = os.path.join(ftfpath, year, f"{month}月.docx")
+        if not os.path.exists(path):
+            return None
+        try:
+            paragraphs = [p.text.strip() for p in Document(path).paragraphs]
+        except Exception:
+            return None
+        half = len(paragraphs) // 2
+        marks = [
+            (index, text, index <= half)
+            for index, text in enumerate(paragraphs, 1)
+            if text in ("跨月", "跨年")
+        ]
+        return {
+            "first": any(first for _, _, first in marks),
+            "second": any(not first for _, _, first in marks),
+        }
+
+    def _check_cross_span_continuity(self, year: str) -> int:
+        """检查各月事件记录文档之间的跨月/跨年事件是否连续"""
+        spans = {
+            month: self._month_cross_spans(year, str(month))
+            for month in range(1, 13)
+        }
+        irregularity_count = 0
+        for month in range(1, 13):
+            current = spans[month]
+            if current is None:
+                continue
+            prev_year = str(int(year) - 1) if month == 1 else year
+            prev_month = 12 if month == 1 else month - 1
+            next_year = str(int(year) + 1) if month == 12 else year
+            next_month = 1 if month == 12 else month + 1
+            prev = (
+                spans[prev_month]
+                if prev_year == year
+                else self._month_cross_spans(prev_year, str(prev_month))
+            )
+            nxt = (
+                spans[next_month]
+                if next_year == year
+                else self._month_cross_spans(next_year, str(next_month))
+            )
+            start_covered = current["first"] or (
+                prev is not None and prev["second"]
+            )
+            end_covered = current["second"] or (
+                nxt is not None and nxt["first"]
+            )
+            if prev is None and not current["first"]:
+                start_covered = None
+            if nxt is None and not current["second"]:
+                end_covered = None
+            if start_covered is not False and end_covered is not False:
+                continue
+            if start_covered is False and end_covered is False:
+                message = (
+                    f"{year}年{month}月事件记录文档: "
+                    "未发现跨月或跨年事件，请更正"
+                )
+            elif start_covered is False:
+                message = (
+                    f"{year}年{month}月事件记录文档: "
+                    f"缺少与{prev_year}年{prev_month}月之间的"
+                    "跨月或跨年事件，请更正"
+                )
+            else:
+                message = (
+                    f"{year}年{month}月事件记录文档: "
+                    f"缺少与{next_year}年{next_month}月之间的"
+                    "跨月或跨年事件，请更正"
+                )
+            print(f"{self.color}{message}")
+            log(message, "info", logfile_only=True)
+            irregularity_count += 1
+        return irregularity_count
+
     def _check_event_record(
         self, paragraphs: List[Paragraph], year: str, month: str
     ):
-        irregularity_count = 0
+        irregularity_count = self._check_cross_span(paragraphs, year, month)
         parts = []
         possible_monthly_assessment = []
         for paragraph in paragraphs:
@@ -2022,6 +2143,7 @@ class FTFCmd(Cmd):
             /?      显示此帮助文档。
 
         注：由于2023年的文档处于早期阶段，并未统一格式，因此不会检查2023年的文档。
+        跨月或跨年事件会结合相邻月份文档判断，某月文档中没有跨月或跨年事件不一定是错误。
         """
         if args.split(" ")[0] == "/?" or args == "":
             print(self.color + self.do_check.__doc__)
@@ -2091,6 +2213,7 @@ class FTFCmd(Cmd):
             docments_path = os.path.join(ftfpath, year)
             for document in natsorted(glob(f"{docments_path}\\*.docx")):
                 irregularity_count += self._check(document)
+            irregularity_count += self._check_cross_span_continuity(year)
         print(
             f"{self.color}对{', '.join(years)}年文档的格式检查已完成，共发现{irregularity_count}项不规范或疑似不规范处"
         )
@@ -2370,6 +2493,34 @@ class FTFAdminCmd(FTFCmd):
 
     CLOUD_API = "https://docs.qq.com/openapi/drive/v2"
 
+    def _access_token_status(self) -> tuple[str, bool]:
+        """返回腾讯文档 access_token 的提醒信息与是否已过期"""
+        expiry = access_token_expiry()
+        if expiry is None:
+            return "", False
+        remaining = (expiry - datetime.datetime.now()).total_seconds()
+        if remaining <= 0:
+            return (
+                f"腾讯文档 access_token 已于{expiry:%Y-%m-%d %H:%M}过期，"
+                "请更新 config.ini 的 [Docs] access_token 并重启终端",
+                True,
+            )
+        if remaining <= ACCESS_TOKEN_WARNING_DAYS * 86400:
+            return (
+                f"腾讯文档 access_token 将于{expiry:%Y-%m-%d %H:%M}过期，"
+                "请及时更新 config.ini 的 [Docs] access_token 并重启终端",
+                False,
+            )
+        return "", False
+
+    def _warn_access_token(self) -> bool:
+        """检查 access_token 是否过期或即将过期；已过期时返回 True"""
+        message, expired = self._access_token_status()
+        if message:
+            print(f"{self.color}{message}")
+            log(message, "warning", logfile_only=True)
+        return expired
+
     def _cloud_headers(self) -> dict:
         return {
             "Access-Token": access_token,
@@ -2427,6 +2578,8 @@ class FTFAdminCmd(FTFCmd):
         if year not in self.YEARS:
             print(f"{self.color}无效的年份: {year}")
             log(f"无效的年份: {year}", "warning", logfile_only=True)
+            return
+        if self._warn_access_token():
             return
         root_title = os.path.basename(ftfpath)
         try:
@@ -2542,6 +2695,8 @@ class FTFAdminCmd(FTFCmd):
         if year not in self.YEARS:
             print(f"{self.color}无效的年份: {year}")
             log(f"无效的年份: {year}", "warning", logfile_only=True)
+            return
+        if self._warn_access_token():
             return
         root_title = os.path.basename(ftfpath)
         try:
@@ -2851,6 +3006,8 @@ class FTFAdminCmd(FTFCmd):
         if not os.path.exists(local_path):
             print(f"{self.color}未找到{document}的本地文档")
             log(f"未找到{document}的本地文档", "warning", logfile_only=True)
+            return
+        if self._warn_access_token():
             return
         root_title = os.path.basename(ftfpath)
         try:

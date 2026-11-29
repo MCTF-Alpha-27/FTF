@@ -2,6 +2,7 @@
 飞书自建应用传输层
 """
 
+import datetime
 import json
 import os
 import queue
@@ -480,6 +481,22 @@ def start() -> int:
             "error",
         )
         return 1
+
+    expiry = config.access_token_expiry()
+    if expiry is not None:
+        remaining = (expiry - datetime.datetime.now()).total_seconds()
+        if remaining <= 0:
+            log(
+                "腾讯文档 access_token 已过期，云端命令将不可用，"
+                "请更新 config.ini 的 [Docs] access_token 并重启终端",
+                "warning",
+            )
+        elif remaining <= config.ACCESS_TOKEN_WARNING_DAYS * 86400:
+            log(
+                f"腾讯文档 access_token 将于{expiry:%Y-%m-%d %H:%M}过期，"
+                "请及时更新 config.ini 的 [Docs] access_token 并重启终端",
+                "warning",
+            )
 
     log("监听终端启动中", "info")
     if config.feishu_allowed_open_ids:

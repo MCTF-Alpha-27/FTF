@@ -2,8 +2,12 @@
 配置文件解析
 """
 
-from configparser import ConfigParser
+import base64
+import binascii
+import datetime
+import json
 import os
+from configparser import ConfigParser
 
 config = ConfigParser()
 if not os.path.exists("config.ini"):
@@ -34,6 +38,26 @@ if not os.path.exists("config.ini"):
         config.write(cfgfile)
 
 config.read("config.ini", encoding="utf-8")
+
+# 提前多少天提醒更新腾讯文档 access_token
+ACCESS_TOKEN_WARNING_DAYS = 7
+
+
+def access_token_expiry() -> datetime.datetime | None:
+    """解析腾讯文档 access_token 的到期时间；无法解析时返回 None"""
+    parts = access_token.split(".")
+    if len(parts) != 3:
+        return None
+    payload = parts[1] + "=" * (-len(parts[1]) % 4)
+    try:
+        data = json.loads(base64.urlsafe_b64decode(payload))
+        exp = float(data["exp"])
+    except (KeyError, TypeError, ValueError, binascii.Error):
+        return None
+    try:
+        return datetime.datetime.fromtimestamp(exp)
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def _option(section, option, default=""):

@@ -9,16 +9,16 @@ import logging
 from colorama import Fore, init
 from libs.Common import config
 
+if not os.path.exists("logs"):
+    os.mkdir("logs")
+
 logging.basicConfig(
-    filename=f"logs/{time.strftime(r'%Y-%m-%d-%H.%M.%S')}.log",
+    filename=f"logs/{time.strftime(r'%Y-%m-%d')}.log",
     level=logging.INFO,
     format="[%(asctime)s] [%(levelname)s]: %(message)s",
     encoding="utf-8",
 )
 init()
-
-if not os.path.exists("logs"):
-    os.mkdir("logs")
 
 
 def log(text, level="normal", *, logfile_only=False):
