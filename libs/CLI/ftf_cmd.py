@@ -1502,54 +1502,83 @@ class FTFCmd(Cmd):
             month: self._month_cross_spans(year, str(month))
             for month in range(1, 13)
         }
-        irregularity_count = 0
+
+        def get_spans(target_year: str, month: int) -> dict | None:
+            if target_year == year:
+                return spans[month]
+            return self._month_cross_spans(target_year, str(month))
+
+        boundaries = [(str(int(year) - 1), 12, year, 1)]
+        boundaries += [
+            (year, month, year, month + 1) for month in range(1, 12)
+        ]
+        boundaries.append((year, 12, str(int(year) + 1), 1))
+
+        states = {}
+        for left_year, left_month, right_year, right_month in boundaries:
+            key = (left_year, left_month, right_year, right_month)
+            left = get_spans(left_year, left_month)
+            right = get_spans(right_year, right_month)
+            if left is None and right is None:
+                states[key] = "unknown"
+            elif left is None:
+                states[key] = "covered" if right["first"] else "unknown"
+            elif right is None:
+                states[key] = "covered" if left["second"] else "unknown"
+            elif left["second"] and right["first"]:
+                states[key] = "duplicate"
+            elif left["second"] or right["first"]:
+                states[key] = "covered"
+            else:
+                states[key] = "missing"
+
+        start_keys = {}
+        end_keys = {}
         for month in range(1, 13):
-            current = spans[month]
-            if current is None:
-                continue
             prev_year = str(int(year) - 1) if month == 1 else year
             prev_month = 12 if month == 1 else month - 1
             next_year = str(int(year) + 1) if month == 12 else year
             next_month = 1 if month == 12 else month + 1
-            prev = (
-                spans[prev_month]
-                if prev_year == year
-                else self._month_cross_spans(prev_year, str(prev_month))
-            )
-            nxt = (
-                spans[next_month]
-                if next_year == year
-                else self._month_cross_spans(next_year, str(next_month))
-            )
-            start_covered = current["first"] or (
-                prev is not None and prev["second"]
-            )
-            end_covered = current["second"] or (
-                nxt is not None and nxt["first"]
-            )
-            if prev is None and not current["first"]:
-                start_covered = None
-            if nxt is None and not current["second"]:
-                end_covered = None
-            if start_covered is not False and end_covered is not False:
+            start_keys[month] = (prev_year, prev_month, year, month)
+            end_keys[month] = (year, month, next_year, next_month)
+
+        irregularity_count = 0
+        reported = set()
+        for month in range(1, 13):
+            if spans[month] is None:
                 continue
-            if start_covered is False and end_covered is False:
+            start_key = start_keys[month]
+            end_key = end_keys[month]
+            if states[start_key] == "missing" and states[end_key] == "missing":
                 message = (
                     f"{year}年{month}月事件记录文档: "
                     "未发现跨月或跨年事件，请更正"
                 )
-            elif start_covered is False:
+                print(f"{self.color}{message}")
+                log(message, "info", logfile_only=True)
+                irregularity_count += 1
+                reported.add(start_key)
+                reported.add(end_key)
+
+        for left_year, left_month, right_year, right_month in boundaries:
+            key = (left_year, left_month, right_year, right_month)
+            if key in reported:
+                continue
+            state = states[key]
+            if state == "missing":
                 message = (
-                    f"{year}年{month}月事件记录文档: "
-                    f"缺少与{prev_year}年{prev_month}月之间的"
-                    "跨月或跨年事件，请更正"
+                    f"{left_year}年{left_month}月与"
+                    f"{right_year}年{right_month}月之间"
+                    "缺少跨月或跨年事件，请更正"
+                )
+            elif state == "duplicate":
+                message = (
+                    f"{left_year}年{left_month}月与"
+                    f"{right_year}年{right_month}月之间"
+                    "重复出现跨月或跨年事件，请更正"
                 )
             else:
-                message = (
-                    f"{year}年{month}月事件记录文档: "
-                    f"缺少与{next_year}年{next_month}月之间的"
-                    "跨月或跨年事件，请更正"
-                )
+                continue
             print(f"{self.color}{message}")
             log(message, "info", logfile_only=True)
             irregularity_count += 1
