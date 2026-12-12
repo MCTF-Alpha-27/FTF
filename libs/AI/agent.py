@@ -61,6 +61,7 @@ SYSTEM_PROMPT = """你是《朝花夕拾协议》终端的助手。
 - “校验2023年云端文件” → verify_cloud，year="2023"。
 - “检查2023年文档格式” → check_documents，years="2023"。
 - “2023年云端有哪些文件” → list_cloud_files，year="2023"。
+- “把2026年10月和11月上传到云端” → upload_document，documents=["2026/10", "2026/11"]。
 - “把2025年3月的文档发给我” → send_file，document="2025/3"。
 - “发我2025年年度总结” → send_file，document="2025/annual_summary"。
 - “把《朝花夕拾协议》发给我” → send_file，document="protocol"。
@@ -725,7 +726,16 @@ def _build_verify(args: dict[str, Any]) -> str:
 
 
 def _build_upload(args: dict[str, Any]) -> str:
-    return f"upload {_document(str(args['document']))}"
+    documents = args.get("documents")
+    if isinstance(documents, str):
+        documents = re.split(r"[\s,，]+", documents.strip())
+    if not isinstance(documents, (list, tuple)):
+        raise ValueError("documents 必须是文档名列表")
+    documents = [str(document).strip() for document in documents]
+    documents = [document for document in documents if document]
+    if not documents:
+        raise ValueError("documents 不能为空")
+    return "upload " + " ".join(_document(document) for document in documents)
 
 
 def _build_send_file(args: dict[str, Any]) -> str:
@@ -984,16 +994,22 @@ TOOLS: dict[str, Tool] = {
             "把本地文档上传到《朝花夕拾协议》云端"
             "（创始人命令，需要人工确认）。"
             "只在用户明确说“上传到云端”时使用。"
+            "可一次上传多个文档。"
         ),
         parameters={
             "type": "object",
             "properties": {
-                "document": {
-                    "type": "string",
-                    "description": "文档名，例如 2026/10 或 2025/annual_summary",
+                "documents": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "description": (
+                        "文档名列表，例如 "
+                        '["2026/10", "2025/annual_summary"]'
+                    ),
                 },
             },
-            "required": ["document"],
+            "required": ["documents"],
             "additionalProperties": False,
         },
         builder=_build_upload,

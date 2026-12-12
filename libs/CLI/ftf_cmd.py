@@ -15,9 +15,9 @@ from libs.Common.config import (
     ACCESS_TOKEN_WARNING_DAYS,
     access_token,
     access_token_expiry,
+    access_token_open_id,
     client_id,
     ftfpath,
-    open_id,
 )
 from libs.Common.exceptions import AdminMode, CommandLineExit
 from libs.Common.functions import log, choice, display_width, pad
@@ -58,11 +58,6 @@ class FTFCmd(Cmd):
         stdout: IO[str] | None = None,
     ) -> None:
         super().__init__(completekey, stdin, stdout)
-        self.YEARS = natsorted(
-            i
-            for i in os.listdir(ftfpath)
-            if os.path.isdir(os.path.join(ftfpath, i))
-        )
         self.color = Fore.LIGHTGREEN_EX
         self.POSITIVE_LEVELS = ("高", "中", "低")
         self.NEGATIVE_LEVELS = ("严重", "中", "轻微")
@@ -88,6 +83,15 @@ class FTFCmd(Cmd):
             "标准的一年",
             "杰出的一年",
             "优秀的一年",
+        )
+
+    @property
+    def YEARS(self) -> list[str]:
+        """按自然顺序返回根目录下的年份文件夹"""
+        return natsorted(
+            i
+            for i in os.listdir(ftfpath)
+            if os.path.isdir(os.path.join(ftfpath, i))
         )
 
     def emptyline(self):
@@ -137,6 +141,40 @@ class FTFCmd(Cmd):
             print(self.color + self.do_exit.__doc__)
             return
         raise CommandLineExit()
+
+    def do_reload(self, args: str):
+        """
+        重新读取 config.ini。
+
+        语法：reload [/?]
+            无参数  重新读取 config.ini 并更新当前会话的配置。
+            /?      显示此帮助文档。
+        """
+        if args.split(" ")[0] == "/?":
+            print(self.color + self.do_reload.__doc__)
+            return
+        import libs.Common.config as config_module
+
+        try:
+            importlib.reload(config_module)
+        except Exception as e:
+            message = f"重新读取配置文件失败: {e}"
+            print(f"{self.color}{message}")
+            log(message, "error", logfile_only=True)
+            return
+        config_values = {
+            "ACCESS_TOKEN_WARNING_DAYS": (
+                config_module.ACCESS_TOKEN_WARNING_DAYS
+            ),
+            "access_token": config_module.access_token,
+            "access_token_expiry": config_module.access_token_expiry,
+            "access_token_open_id": config_module.access_token_open_id,
+            "client_id": config_module.client_id,
+            "ftfpath": config_module.ftfpath,
+        }
+        globals().update(config_values)
+        print(f"{self.color}配置文件已重新读取")
+        log("配置文件已重新读取", "info", logfile_only=True)
 
     def _find(self, document: str, keywords: set[str], count: int) -> int:
         if os.path.basename(document).startswith("~$"):
@@ -1183,6 +1221,20 @@ class FTFCmd(Cmd):
                     logfile_only=True,
                 )
                 irregularity_count += 1
+            if line == 3 and not re.match(
+                rf"^{year}年共有\d+个新事物（或重大事件）$",
+                paragraph.text,
+            ):
+                print(
+                    f"{self.color}{year}年年度总结第{line}个段落: "
+                    f"应为“{year}年共有N个新事物（或重大事件）”，请更正"
+                )
+                log(
+                    f"{year}年年度总结第{line}个段落: 应为“{year}年共有N个新事物（或重大事件）”，请更正",
+                    "info",
+                    logfile_only=True,
+                )
+                irregularity_count += 1
             if "," in paragraph.text:
                 print(
                     f"{self.color}{year}年年度总结第{line}个段落: 不应出现半角逗号，请更正"
@@ -1351,6 +1403,48 @@ class FTFCmd(Cmd):
                 logfile_only=True,
             )
             irregularity_count += 1
+        theme_song_line = next(
+            (
+                paragraph.text
+                for paragraph in paragraphs
+                if paragraph.text.startswith("年主题曲：")
+            ),
+            "",
+        )
+        if theme_song_line:
+            theme_song_names = re.findall(r"《([^》]+)》", theme_song_line)
+            directory = os.path.join(ftfpath, year)
+            for name in theme_song_names:
+                filename = f"{year}年主题曲《{name}》.docx"
+                if not os.path.exists(os.path.join(directory, filename)):
+                    print(
+                        f"{self.color}{year}年年度总结: 未找到主题曲文件“{filename}”，请更正"
+                    )
+                    log(
+                        f"{year}年年度总结: 未找到主题曲文件“{filename}”，请更正",
+                        "info",
+                        logfile_only=True,
+                    )
+                    irregularity_count += 1
+            for filename in os.listdir(directory):
+                prefix = f"{year}年主题曲《"
+                if not (
+                    filename.startswith(prefix)
+                    and filename.endswith("》.docx")
+                ):
+                    continue
+                name = filename[len(prefix) : -len("》.docx")]
+                if name not in theme_song_names:
+                    print(
+                        f"{self.color}{year}年年度总结: "
+                        f"主题曲文件“{filename}”未在年度总结中列出，请更正"
+                    )
+                    log(
+                        f"{year}年年度总结: 主题曲文件“{filename}”未在年度总结中列出，请更正",
+                        "info",
+                        logfile_only=True,
+                    )
+                    irregularity_count += 1
         if "年文章：" not in str([p.text for p in paragraphs]):
             print(
                 f"{self.color}{year}年年度总结: 缺少年文章部分（若没有也请标记为“无”），请更正"
@@ -1584,6 +1678,132 @@ class FTFCmd(Cmd):
             irregularity_count += 1
         return irregularity_count
 
+    @staticmethod
+    def _chinese_number(text: str) -> int | None:
+        """把“二十二”这样的中文数字转换为整数"""
+        digits = {
+            "零": 0,
+            "一": 1,
+            "二": 2,
+            "三": 3,
+            "四": 4,
+            "五": 5,
+            "六": 6,
+            "七": 7,
+            "八": 8,
+            "九": 9,
+        }
+        if not text or any(
+            char not in digits and char != "十" for char in text
+        ):
+            return None
+        if "十" in text:
+            tens_text, _, ones_text = text.partition("十")
+            tens = digits[tens_text] if tens_text else 1
+            ones = digits[ones_text] if ones_text else 0
+            return tens * 10 + ones
+        return digits[text]
+
+    @staticmethod
+    def _chinese_number_text(number: int) -> str:
+        """把整数转换为“二十二”这样的中文数字"""
+        digits = "零一二三四五六七八九"
+        if number < 10:
+            return digits[number]
+        if number < 20:
+            return "十" + (digits[number % 10] if number % 10 else "")
+        tens, ones = divmod(number, 10)
+        return digits[tens] + "十" + (digits[ones] if ones else "")
+
+    @staticmethod
+    def _week_number(head: str) -> tuple[str, int, str] | None:
+        """从周块首行提取周度编号，返回前缀、数字与原始片段"""
+        matched = re.search(r"周度：([^）]*)", head)
+        if matched is None:
+            return None
+        for segment in re.split(r"[，、]", matched.group(1)):
+            found = re.match(
+                r"([\u4e00-\u9fa5]+?)第([一二三四五六七八九十]+)周",
+                segment,
+            )
+            if found is None:
+                continue
+            number = FTFCmd._chinese_number(found.group(2))
+            if number is not None:
+                return found.group(1), number, found.group(0)
+        return None
+
+    def _month_week_sequence(self, year: str, month: str) -> list[dict] | None:
+        """读取某月事件记录文档中按顺序排列的周块"""
+        path = os.path.join(ftfpath, year, f"{month}月.docx")
+        if not os.path.exists(path):
+            return None
+        try:
+            paragraphs = [p.text.strip() for p in Document(path).paragraphs]
+        except Exception:
+            return None
+        parts = []
+        current = []
+        for text in paragraphs:
+            if text == "":
+                if current:
+                    parts.append(current)
+                current = []
+                continue
+            current.append(text)
+        if current:
+            parts.append(current)
+        sequence = []
+        for index, part in enumerate(parts, 1):
+            if not part or part[0].startswith("月度评估："):
+                continue
+            label = re.search(r"周度：([^）]*)", part[0])
+            week_number = self._week_number(part[0])
+            sequence.append(
+                {
+                    "year": year,
+                    "month": month,
+                    "index": index,
+                    "label": label.group(1) if label else "",
+                    "prefix": week_number[0] if week_number else None,
+                    "number": week_number[1] if week_number else None,
+                    "segment": week_number[2] if week_number else "",
+                }
+            )
+        return sequence
+
+    def _check_week_number_continuity(self, year: str) -> int:
+        """检查相邻周块的周度编号是否连续"""
+        entries = []
+        months = [(str(int(year) - 1), "12")]
+        months += [(year, str(month)) for month in range(1, 13)]
+        for target_year, month in months:
+            sequence = self._month_week_sequence(target_year, month)
+            if sequence:
+                entries.extend(sequence)
+        irregularity_count = 0
+        for previous, current in zip(entries, entries[1:]):
+            if current["year"] != year:
+                continue
+            if previous["prefix"] is None or current["prefix"] is None:
+                continue
+            if previous["prefix"] != current["prefix"]:
+                continue
+            expected = previous["number"] + 1
+            if current["number"] == expected:
+                continue
+            message = (
+                f"{current['year']}年{current['month']}月事件记录文档"
+                f"第{current['index']}周（{current['label']}）: "
+                f"周度编号不连续（上一周为{previous['segment']}，"
+                f"应为{current['prefix']}第"
+                f"{self._chinese_number_text(expected)}周），请更正"
+            )
+            print(f"{self.color}{message}")
+            log(message, "info", logfile_only=True)
+            irregularity_count += 1
+        return irregularity_count
+
     def _check_event_record(
         self, paragraphs: List[Paragraph], year: str, month: str
     ):
@@ -1596,51 +1816,162 @@ class FTFCmd(Cmd):
                 possible_monthly_assessment = []
                 continue
             possible_monthly_assessment.append(paragraph.text)
-        for part in parts:
+        last_date = None
+        for index, part in enumerate(parts, 1):
             if not part:
                 continue
-            if not re.search(r"(\d+)年(\d+)月", part[0]):
-                print(
-                    f"{self.color}{year}年{month}月事件记录文档第{parts.index(part) + 1}周: 未记录时间，请更正"
+            week_label = f"第{index}周"
+            matched_week = re.search(r"（周度：([^）]+)）", part[0])
+            if matched_week:
+                week_label += f"（{matched_week.group(1)}）"
+            date_match = re.match(
+                r"^(\d{4})年(\d{1,2})月(\d{1,2})日星期([一二三四五六日])",
+                part[0],
+            )
+            if date_match is None:
+                if re.search(r"(\d+)年(\d+)月", part[0]):
+                    message = (
+                        f"{year}年{month}月事件记录文档{week_label}: "
+                        "首行日期格式不规范（应为“YYYY年M月D日星期X”），请更正"
+                    )
+                else:
+                    message = (
+                        f"{year}年{month}月事件记录文档{week_label}: "
+                        "未记录时间，请更正"
+                    )
+                print(f"{self.color}{message}")
+                log(message, "info", logfile_only=True)
+                irregularity_count += 1
+            else:
+                date_year, date_month, date_day, date_weekday = (
+                    date_match.groups()
                 )
-                log(
-                    f"{year}年{month}月事件记录文档第{parts.index(part) + 1}周: 未记录时间，请更正",
-                    "info",
-                    logfile_only=True,
+                if int(date_month) != int(month):
+                    message = (
+                        f"{year}年{month}月事件记录文档{week_label}: "
+                        f"记录的月份为{date_month}月，与文档月份不符，请更正"
+                    )
+                    print(f"{self.color}{message}")
+                    log(message, "info", logfile_only=True)
+                    irregularity_count += 1
+                try:
+                    date = datetime.datetime(
+                        int(date_year), int(date_month), int(date_day)
+                    )
+                except ValueError:
+                    message = (
+                        f"{year}年{month}月事件记录文档{week_label}: "
+                        f"日期“{date_match.group(0)}”无效，请更正"
+                    )
+                    print(f"{self.color}{message}")
+                    log(message, "info", logfile_only=True)
+                    irregularity_count += 1
+                else:
+                    actual_weekday = "一二三四五六日"[date.weekday()]
+                    if actual_weekday != date_weekday:
+                        message = (
+                            f"{year}年{month}月事件记录文档{week_label}: "
+                            f"星期与日期不符（应为星期{actual_weekday}），请更正"
+                        )
+                        print(f"{self.color}{message}")
+                        log(message, "info", logfile_only=True)
+                        irregularity_count += 1
+                    if last_date is not None and date <= last_date:
+                        message = (
+                            f"{year}年{month}月事件记录文档{week_label}: "
+                            "日期未按顺序递增，请更正"
+                        )
+                        print(f"{self.color}{message}")
+                        log(message, "info", logfile_only=True)
+                        irregularity_count += 1
+                    last_date = date
+            positive_indexes = [
+                i
+                for i, line in enumerate(part)
+                if line.startswith("正面情感评估：")
+            ]
+            negative_indexes = [
+                i
+                for i, line in enumerate(part)
+                if line.startswith("负面情感评估：")
+            ]
+            weekly_indexes = [
+                i
+                for i, line in enumerate(part)
+                if line.startswith("周度评估：")
+            ]
+            for label, indexes in (
+                ("正面情感评估", positive_indexes),
+                ("负面情感评估", negative_indexes),
+                ("周度评估", weekly_indexes),
+            ):
+                if len(indexes) > 1:
+                    message = (
+                        f"{year}年{month}月事件记录文档{week_label}: "
+                        f"{label}出现{len(indexes)}次，请更正"
+                    )
+                    print(f"{self.color}{message}")
+                    log(message, "info", logfile_only=True)
+                    irregularity_count += 1
+            if (
+                positive_indexes
+                and negative_indexes
+                and min(positive_indexes) > min(negative_indexes)
+            ):
+                message = (
+                    f"{year}年{month}月事件记录文档{week_label}: "
+                    "正面情感评估应位于负面情感评估之前，请更正"
                 )
+                print(f"{self.color}{message}")
+                log(message, "info", logfile_only=True)
+                irregularity_count += 1
+            if (
+                negative_indexes
+                and weekly_indexes
+                and min(negative_indexes) > min(weekly_indexes)
+            ):
+                message = (
+                    f"{year}年{month}月事件记录文档{week_label}: "
+                    "负面情感评估应位于周度评估之前，请更正"
+                )
+                print(f"{self.color}{message}")
+                log(message, "info", logfile_only=True)
+                irregularity_count += 1
+            if weekly_indexes and max(weekly_indexes) != len(part) - 1:
+                message = (
+                    f"{year}年{month}月事件记录文档{week_label}: "
+                    "周度评估应位于该周最后一行，请更正"
+                )
+                print(f"{self.color}{message}")
+                log(message, "info", logfile_only=True)
                 irregularity_count += 1
             if "周度：" in part[0]:
-                possible_weekly_assessment = part[-1]
-                if possible_weekly_assessment.startswith("周度评估："):
-                    weekly_assessment = possible_weekly_assessment.split("：")[
+                if not weekly_indexes:
+                    message = (
+                        f"{year}年{month}月事件记录文档{week_label}: "
+                        "缺少周度评估，请更正"
+                    )
+                    print(f"{self.color}{message}")
+                    log(message, "info", logfile_only=True)
+                    irregularity_count += 1
+                else:
+                    weekly_assessment = part[weekly_indexes[0]].split("：", 1)[
                         1
                     ]
                     if weekly_assessment not in self.WEEKLY_JUDGMENT:
-                        print(
-                            f"{self.color}{year}年{month}月事件记录文档第{parts.index(part) + 1}周: 周度评估内容无效，请更正"
+                        message = (
+                            f"{year}年{month}月事件记录文档{week_label}: "
+                            "周度评估内容无效，请更正"
                         )
-                        log(
-                            f"{year}年{month}月事件记录文档第{parts.index(part) + 1}周: 周度评估内容无效，请更正",
-                            "info",
-                            logfile_only=True,
-                        )
+                        print(f"{self.color}{message}")
+                        log(message, "info", logfile_only=True)
                         irregularity_count += 1
-                else:
-                    print(
-                        f"{self.color}{year}年{month}月事件记录文档第{parts.index(part) + 1}周: 缺少周度评估，请更正"
-                    )
-                    log(
-                        f"{year}年{month}月事件记录文档第{parts.index(part) + 1}周: 缺少周度评估，请更正",
-                        "info",
-                        logfile_only=True,
-                    )
-                    irregularity_count += 1
             if "正面情感评估：" not in str(part):
                 print(
-                    f"{self.color}{year}年{month}月事件记录文档第{parts.index(part) + 1}周: 缺少正面情感评估，请更正"
+                    f"{self.color}{year}年{month}月事件记录文档{week_label}: 缺少正面情感评估，请更正"
                 )
                 log(
-                    f"{year}年{month}月事件记录文档第{parts.index(part) + 1}周: 缺少正面情感评估，请更正",
+                    f"{year}年{month}月事件记录文档{week_label}: 缺少正面情感评估，请更正",
                     "info",
                     logfile_only=True,
                 )
@@ -1659,10 +1990,10 @@ class FTFCmd(Cmd):
                             positive_assessment = None
                         if positive_level not in self.POSITIVE_LEVELS:
                             print(
-                                f"{self.color}{year}年{month}月事件记录文档第{parts.index(part) + 1}周: 正面情感类型等级无效，请更正"
+                                f"{self.color}{year}年{month}月事件记录文档{week_label}: 正面情感类型等级无效，请更正"
                             )
                             log(
-                                f"{year}年{month}月事件记录文档第{parts.index(part) + 1}周: 正面情感类型等级无效，请更正",
+                                f"{year}年{month}月事件记录文档{week_label}: 正面情感类型等级无效，请更正",
                                 "info",
                                 logfile_only=True,
                             )
@@ -1672,10 +2003,10 @@ class FTFCmd(Cmd):
                             and positive_assessment not in self.POSITIVE_ASSESS
                         ):
                             print(
-                                f"{self.color}{year}年{month}月事件记录文档第{parts.index(part) + 1}周: 积极情感评估等级无效，请更正"
+                                f"{self.color}{year}年{month}月事件记录文档{week_label}: 积极情感评估等级无效，请更正"
                             )
                             log(
-                                f"{year}年{month}月事件记录文档第{parts.index(part) + 1}周: 积极情感评估等级无效，请更正",
+                                f"{year}年{month}月事件记录文档{week_label}: 积极情感评估等级无效，请更正",
                                 "info",
                                 logfile_only=True,
                             )
@@ -1703,20 +2034,20 @@ class FTFCmd(Cmd):
                     != positive_assessment
                 ):
                     print(
-                        f"{self.color}{year}年{month}月事件记录文档第{parts.index(part) + 1}周: 正面情感评估等级错误，本周出现的最高等级为{self.POSITIVE_ASSESS[positive_assessment_highest]}，请更正"
+                        f"{self.color}{year}年{month}月事件记录文档{week_label}: 积极情感评估等级错误，本周出现的最高等级为{self.POSITIVE_ASSESS[positive_assessment_highest]}，请更正"
                     )
                     log(
-                        f"{year}年{month}月事件记录文档第{parts.index(part) + 1}周: 正面情感评估等级错误，本周出现的最高等级为{self.POSITIVE_ASSESS[positive_assessment_highest]}，请更正",
+                        f"{year}年{month}月事件记录文档{week_label}: 积极情感评估等级错误，本周出现的最高等级为{self.POSITIVE_ASSESS[positive_assessment_highest]}，请更正",
                         "info",
                         logfile_only=True,
                     )
                     irregularity_count += 1
             if "负面情感评估：" not in str(part):
                 print(
-                    f"{self.color}{year}年{month}月事件记录文档第{parts.index(part) + 1}周: 缺少负面情感评估，请更正"
+                    f"{self.color}{year}年{month}月事件记录文档{week_label}: 缺少负面情感评估，请更正"
                 )
                 log(
-                    f"{year}年{month}月事件记录文档第{parts.index(part) + 1}周: 缺少负面情感评估，请更正",
+                    f"{year}年{month}月事件记录文档{week_label}: 缺少负面情感评估，请更正",
                     "info",
                     logfile_only=True,
                 )
@@ -1735,10 +2066,10 @@ class FTFCmd(Cmd):
                             negative_assessment = None
                         if negative_level not in self.NEGATIVE_LEVELS:
                             print(
-                                f"{self.color}{year}年{month}月事件记录文档第{parts.index(part) + 1}周: 负面情感类型等级无效，请更正"
+                                f"{self.color}{year}年{month}月事件记录文档{week_label}: 负面情感类型等级无效，请更正"
                             )
                             log(
-                                f"{year}年{month}月事件记录文档第{parts.index(part) + 1}周: 负面情感类型等级无效，请更正",
+                                f"{year}年{month}月事件记录文档{week_label}: 负面情感类型等级无效，请更正",
                                 "info",
                                 logfile_only=True,
                             )
@@ -1748,10 +2079,10 @@ class FTFCmd(Cmd):
                             and negative_assessment not in self.NEGATIVE_ASSESS
                         ):
                             print(
-                                f"{self.color}{year}年{month}月事件记录文档第{parts.index(part) + 1}周: 消极情感评估等级无效，请更正"
+                                f"{self.color}{year}年{month}月事件记录文档{week_label}: 消极情感评估等级无效，请更正"
                             )
                             log(
-                                f"{year}年{month}月事件记录文档第{parts.index(part) + 1}周: 消极情感评估等级无效，请更正",
+                                f"{year}年{month}月事件记录文档{week_label}: 消极情感评估等级无效，请更正",
                                 "info",
                                 logfile_only=True,
                             )
@@ -1779,10 +2110,10 @@ class FTFCmd(Cmd):
                     != negative_assessment
                 ):
                     print(
-                        f"{self.color}{year}年{month}月事件记录文档第{parts.index(part) + 1}周: 负面情感评估等级错误，本周出现的最高等级为{self.NEGATIVE_ASSESS[negative_assessment_highest]}，请更正"
+                        f"{self.color}{year}年{month}月事件记录文档{week_label}: 消极情感评估等级错误，本周出现的最高等级为{self.NEGATIVE_ASSESS[negative_assessment_highest]}，请更正"
                     )
                     log(
-                        f"{year}年{month}月事件记录文档第{parts.index(part) + 1}周: 负面情感评估等级错误，本周出现的最高等级为{self.NEGATIVE_ASSESS[negative_assessment_highest]}，请更正",
+                        f"{year}年{month}月事件记录文档{week_label}: 消极情感评估等级错误，本周出现的最高等级为{self.NEGATIVE_ASSESS[negative_assessment_highest]}，请更正",
                         "info",
                         logfile_only=True,
                     )
@@ -2243,6 +2574,7 @@ class FTFCmd(Cmd):
             for document in natsorted(glob(f"{docments_path}\\*.docx")):
                 irregularity_count += self._check(document)
             irregularity_count += self._check_cross_span_continuity(year)
+            irregularity_count += self._check_week_number_continuity(year)
         print(
             f"{self.color}对{', '.join(years)}年文档的格式检查已完成，共发现{irregularity_count}项不规范或疑似不规范处"
         )
@@ -2554,9 +2886,24 @@ class FTFAdminCmd(FTFCmd):
         return {
             "Access-Token": access_token,
             "Client-Id": client_id,
-            "Open-Id": open_id,
+            "Open-Id": access_token_open_id(),
             "Accept": "application/json",
         }
+
+    @staticmethod
+    def _check_cloud_result(result: dict) -> None:
+        """检查腾讯文档接口返回码，失败时抛出异常"""
+        if result.get("ret") == 0:
+            return
+        message = (
+            f"接口返回错误（ret={result.get('ret')}）: {result.get('msg')}"
+        )
+        if result.get("ret") == 10303:
+            message += (
+                "；Open-Id 与 Access-Token 不匹配，"
+                "请更新 config.ini 的 [Docs] access_token"
+            )
+        raise Exception(message)
 
     def _cloud_list_folder(self, folder_id: str | None = None) -> list[dict]:
         url = f"{self.CLOUD_API}/folders"
@@ -2572,10 +2919,7 @@ class FTFAdminCmd(FTFCmd):
             )
             response.raise_for_status()
             result = response.json()
-            if result.get("ret") != 0:
-                raise Exception(
-                    f"接口返回错误（ret={result.get('ret')}）: {result.get('msg')}"
-                )
+            self._check_cloud_result(result)
             data = result.get("data") or {}
             items.extend(data.get("list") or [])
             next_start = data.get("next") or 0
@@ -2884,10 +3228,7 @@ class FTFAdminCmd(FTFCmd):
         response = requests.post(url, headers=headers, data=data)
         response.raise_for_status()
         result = response.json()
-        if result.get("ret") != 0:
-            raise Exception(
-                f"接口返回错误（ret={result.get('ret')}）: {result.get('msg')}"
-            )
+        self._check_cloud_result(result)
         return (result.get("data") or {}).get("ID")
 
     def _cloud_file_metadata(self, file_id: str) -> dict:
@@ -2895,10 +3236,7 @@ class FTFAdminCmd(FTFCmd):
         response = requests.get(url, headers=self._cloud_headers())
         response.raise_for_status()
         result = response.json()
-        if result.get("ret") != 0:
-            raise Exception(
-                f"接口返回错误（ret={result.get('ret')}）: {result.get('msg')}"
-            )
+        self._check_cloud_result(result)
         return result.get("data") or {}
 
     def _cloud_delete_file(self, file_id: str) -> None:
@@ -2908,10 +3246,7 @@ class FTFAdminCmd(FTFCmd):
         )
         response.raise_for_status()
         result = response.json()
-        if result.get("ret") != 0:
-            raise Exception(
-                f"接口返回错误（ret={result.get('ret')}）: {result.get('msg')}"
-            )
+        self._check_cloud_result(result)
 
     def _cloud_md5(self, path: str) -> str:
         digest = hashlib.md5()
@@ -2937,10 +3272,7 @@ class FTFAdminCmd(FTFCmd):
         )
         response.raise_for_status()
         result = response.json()
-        if result.get("ret") != 0:
-            raise Exception(
-                f"接口返回错误（ret={result.get('ret')}）: {result.get('msg')}"
-            )
+        self._check_cloud_result(result)
         return result.get("data") or {}
 
     def _cloud_put_cos(
@@ -2973,10 +3305,7 @@ class FTFAdminCmd(FTFCmd):
         response = requests.post(url, headers=headers, data=data)
         response.raise_for_status()
         result = response.json()
-        if result.get("ret") != 0:
-            raise Exception(
-                f"接口返回错误（ret={result.get('ret')}）: {result.get('msg')}"
-            )
+        self._check_cloud_result(result)
         return (result.get("data") or {}).get("progressQueryID")
 
     def _cloud_import_progress(self, progress_query_id: str) -> dict:
@@ -2989,115 +3318,22 @@ class FTFAdminCmd(FTFCmd):
             )
             response.raise_for_status()
             result = response.json()
-            if result.get("ret") != 0:
-                raise Exception(
-                    f"接口返回错误（ret={result.get('ret')}）: {result.get('msg')}"
-                )
+            self._check_cloud_result(result)
             data = result.get("data") or {}
             if data.get("ID") and data.get("progress") == 100:
                 return data
             sleep(1)
         raise Exception("查询导入进度超时")
 
-    def do_upload(self, args: str):
-        """
-        上传本地文档到《朝花夕拾协议》云端。
-
-        语法：upload <document> [/?]
-            document    指定的文档。
-                        若格式为<year>/<month>，则上传该月的事件记录文档，如“2026/10”表示2026年10月的事件记录文档。
-                        若格式为<year>/annual_summary，则上传该年度总结，如2026/annual_summary表示2026年的年度总结。
-            /?          显示此帮助文档。
-        """
-        if args.split(" ")[0] == "/?" or args == "":
-            print(self.color + self.do_upload.__doc__)
-            return
-        document = args.split(" ")[0]
-        parts = document.split("/")
-        if len(parts) != 2:
-            print(f"{self.color}无效的文档格式: {document}")
-            log(f"无效的文档格式: {document}", "warning", logfile_only=True)
-            return
-        year, part = parts
-        if year not in self.YEARS:
-            print(f"{self.color}无效的年份: {year}")
-            log(f"无效的年份: {year}", "warning", logfile_only=True)
-            return
-        if part == "annual_summary":
-            title = "年度总结"
-        elif part.isdigit() and 1 <= int(part) <= 12:
-            title = f"{part}月"
-        else:
-            print(f"{self.color}无效的文档格式: {document}")
-            log(f"无效的文档格式: {document}", "warning", logfile_only=True)
-            return
-        local_path = os.path.join(ftfpath, year, f"{title}.docx")
-        if not os.path.exists(local_path):
-            print(f"{self.color}未找到{document}的本地文档")
-            log(f"未找到{document}的本地文档", "warning", logfile_only=True)
-            return
-        if self._warn_access_token():
-            return
-        root_title = os.path.basename(ftfpath)
-        try:
-            root_id = self._cloud_find_folder(None, root_title)
-            if root_id is None:
-                print(
-                    f"{self.color}未在腾讯文档云端找到《朝花夕拾协议》根目录“{root_title}”"
-                )
-                log(
-                    f"未在腾讯文档云端找到《朝花夕拾协议》根目录“{root_title}”",
-                    "warning",
-                    logfile_only=True,
-                )
-                return
-            year_id = self._cloud_find_folder(root_id, year)
-            if year_id is None:
-                year_id = self._cloud_create_folder(year, root_id)
-                print(f"{self.color}云端不存在{year}年文件夹，已创建")
-                log(
-                    f"云端不存在{year}年文件夹，已创建",
-                    "info",
-                    logfile_only=True,
-                )
-            existing = [
-                i
-                for i in self._cloud_list_folder(year_id)
-                if i.get("type") != "folder" and i.get("title") == title
-            ]
-        except Exception as e:
-            print(f"{self.color}访问腾讯文档云端失败: {e}")
-            log(f"访问腾讯文档云端失败: {e}", "error", logfile_only=True)
-            return
-        if existing:
-            print(
-                f"{self.color}云端{year}年文件夹中已存在{len(existing)}个名为“{title}”的文件："
-            )
-            log(
-                f"云端{year}年文件夹中已存在{len(existing)}个名为“{title}”的文件",
-                "warning",
-                logfile_only=True,
-            )
-            for item in existing:
-                print(f"{self.color}- {item.get('ID')}")
-                log(f"- {item.get('ID')}", "info", logfile_only=True)
-            if choice("YN", "是否先删除以上同名文件再上传") != 1:
-                print(self.color + "已取消上传")
-                log("已取消上传", "info", logfile_only=True)
-                return
-            try:
-                for item in existing:
-                    self._cloud_delete_file(item.get("ID"))
-                    print(f"{self.color}已删除云端同名文件 {item.get('ID')}")
-                    log(
-                        f"已删除云端同名文件 {item.get('ID')}",
-                        "info",
-                        logfile_only=True,
-                    )
-            except Exception as e:
-                print(f"{self.color}删除云端同名文件失败: {e}")
-                log(f"删除云端同名文件失败: {e}", "error", logfile_only=True)
-                return
+    def _upload_local_document(
+        self,
+        document: str,
+        year: str,
+        title: str,
+        local_path: str,
+        year_id: str,
+    ) -> bool:
+        """上传单个本地文档到指定的云端年份文件夹"""
         try:
             file_md5 = self._cloud_md5(local_path)
             file_name = os.path.basename(local_path)
@@ -3122,7 +3358,7 @@ class FTFAdminCmd(FTFCmd):
         except Exception as e:
             print(f"{self.color}上传{document}失败: {e}")
             log(f"上传{document}失败: {e}", "error", logfile_only=True)
-            return
+            return False
         new_id = file_info.get("ID")
         new_last_modify = None
         try:
@@ -3151,6 +3387,170 @@ class FTFAdminCmd(FTFCmd):
             "info",
             logfile_only=True,
         )
+        return True
+
+    def do_upload(self, args: str):
+        """
+        上传本地文档到《朝花夕拾协议》云端。
+
+        语法：upload <document> [<document> ...] [/?]
+            document    指定的文档，可一次指定多个，用空格分隔。
+                        若格式为<year>/<month>，则上传该月的事件记录文档，如“2026/10”表示2026年10月的事件记录文档。
+                        若格式为<year>/annual_summary，则上传该年度总结，如2026/annual_summary表示2026年的年度总结。
+            /?          显示此帮助文档。
+        """
+        tokens = args.split()
+        if not tokens or tokens[0] == "/?":
+            print(self.color + self.do_upload.__doc__)
+            return
+        years = self.YEARS
+        documents = []
+        invalid = False
+        seen = set()
+        for document in tokens:
+            parts = document.split("/")
+            if len(parts) != 2:
+                print(f"{self.color}无效的文档格式: {document}")
+                log(
+                    f"无效的文档格式: {document}", "warning", logfile_only=True
+                )
+                invalid = True
+                continue
+            year, part = parts
+            if year not in years:
+                print(f"{self.color}无效的年份: {year}")
+                log(f"无效的年份: {year}", "warning", logfile_only=True)
+                invalid = True
+                continue
+            if part == "annual_summary":
+                title = "年度总结"
+            elif part.isdigit() and 1 <= int(part) <= 12:
+                title = f"{part}月"
+            else:
+                print(f"{self.color}无效的文档格式: {document}")
+                log(
+                    f"无效的文档格式: {document}", "warning", logfile_only=True
+                )
+                invalid = True
+                continue
+            key = (year, title)
+            if key in seen:
+                continue
+            seen.add(key)
+            local_path = os.path.join(ftfpath, year, f"{title}.docx")
+            if not os.path.exists(local_path):
+                print(f"{self.color}未找到{document}的本地文档")
+                log(
+                    f"未找到{document}的本地文档", "warning", logfile_only=True
+                )
+                invalid = True
+                continue
+            documents.append(
+                {
+                    "document": document,
+                    "year": year,
+                    "title": title,
+                    "local_path": local_path,
+                }
+            )
+        if invalid or not documents:
+            return
+        if self._warn_access_token():
+            return
+        root_title = os.path.basename(ftfpath)
+        year_ids = {}
+        existing = {}
+        try:
+            root_id = self._cloud_find_folder(None, root_title)
+            if root_id is None:
+                print(
+                    f"{self.color}未在腾讯文档云端找到《朝花夕拾协议》根目录“{root_title}”"
+                )
+                log(
+                    f"未在腾讯文档云端找到《朝花夕拾协议》根目录“{root_title}”",
+                    "warning",
+                    logfile_only=True,
+                )
+                return
+            for year in natsorted({doc["year"] for doc in documents}):
+                year_id = self._cloud_find_folder(root_id, year)
+                if year_id is None:
+                    year_id = self._cloud_create_folder(year, root_id)
+                    if not year_id:
+                        raise Exception(f"创建{year}年文件夹失败")
+                    print(f"{self.color}云端不存在{year}年文件夹，已创建")
+                    log(
+                        f"云端不存在{year}年文件夹，已创建",
+                        "info",
+                        logfile_only=True,
+                    )
+                year_ids[year] = year_id
+                existing[year] = self._cloud_list_folder(year_id)
+        except Exception as e:
+            print(f"{self.color}访问腾讯文档云端失败: {e}")
+            log(f"访问腾讯文档云端失败: {e}", "error", logfile_only=True)
+            return
+        conflicts = []
+        for doc in documents:
+            for item in existing.get(doc["year"], []):
+                if (
+                    item.get("type") != "folder"
+                    and item.get("title") == doc["title"]
+                ):
+                    conflicts.append((doc, item))
+        failed = set()
+        if conflicts:
+            print(f"{self.color}云端已存在以下同名文件：")
+            log("云端已存在以下同名文件", "warning", logfile_only=True)
+            for doc, item in conflicts:
+                line = f"- {doc['document']}（文档ID: {item.get('ID')}）"
+                print(f"{self.color}{line}")
+                log(line, "info", logfile_only=True)
+            if choice("YN", "是否先删除以上同名文件再上传") != 1:
+                print(self.color + "已取消上传")
+                log("已取消上传", "info", logfile_only=True)
+                return
+            for doc, item in conflicts:
+                try:
+                    self._cloud_delete_file(item.get("ID"))
+                    print(f"{self.color}已删除云端同名文件 {item.get('ID')}")
+                    log(
+                        f"已删除云端同名文件 {item.get('ID')}",
+                        "info",
+                        logfile_only=True,
+                    )
+                except Exception as e:
+                    print(f"{self.color}删除云端同名文件失败: {e}")
+                    log(
+                        f"删除云端同名文件失败: {e}",
+                        "error",
+                        logfile_only=True,
+                    )
+                    failed.add((doc["year"], doc["title"]))
+        success_count = 0
+        failure_count = 0
+        for doc in documents:
+            key = (doc["year"], doc["title"])
+            if key in failed:
+                failure_count += 1
+                continue
+            if self._upload_local_document(
+                doc["document"],
+                doc["year"],
+                doc["title"],
+                doc["local_path"],
+                year_ids[doc["year"]],
+            ):
+                success_count += 1
+            else:
+                failure_count += 1
+        if len(documents) > 1:
+            message = (
+                f"共处理{len(documents)}个文档，"
+                f"成功{success_count}个，失败{failure_count}个"
+            )
+            print(f"{self.color}{message}")
+            log(message, "info", logfile_only=True)
 
     def complete_upload(
         self, text: str, line: str, begidx: int, endidx: int

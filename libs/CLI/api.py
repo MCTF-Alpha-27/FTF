@@ -263,7 +263,7 @@ class TerminalAPI:
         return self.call("verify", *args, answer=answer)
 
     def upload(self, *args: Any, answer: bool | None = None) -> CommandResult:
-        """上传本地文档到云端（创始人命令）。语法：upload <year>/<month|annual_summary>"""
+        """上传本地文档到云端（创始人命令），可一次指定多个文档"""
         return self.call("upload", *args, answer=answer)
 
     @staticmethod

@@ -16,7 +16,6 @@ if not os.path.exists("config.ini"):
     config["Docs"] = {
         "client_id": r"{client_id}",
         "access_token": r"{access_token}",
-        "open_id": r"{open_id}",
     }
     config["Feishu"] = {
         "app_id": r"{app_id}",
@@ -43,21 +42,32 @@ config.read("config.ini", encoding="utf-8")
 ACCESS_TOKEN_WARNING_DAYS = 7
 
 
-def access_token_expiry() -> datetime.datetime | None:
-    """解析腾讯文档 access_token 的到期时间；无法解析时返回 None"""
+def _access_token_payload() -> dict:
+    """解析腾讯文档 access_token 的 JWT 载荷；无法解析时返回空字典"""
     parts = access_token.split(".")
     if len(parts) != 3:
-        return None
+        return {}
     payload = parts[1] + "=" * (-len(parts[1]) % 4)
     try:
         data = json.loads(base64.urlsafe_b64decode(payload))
-        exp = float(data["exp"])
-    except (KeyError, TypeError, ValueError, binascii.Error):
-        return None
+    except (TypeError, ValueError, binascii.Error):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def access_token_expiry() -> datetime.datetime | None:
+    """解析腾讯文档 access_token 的到期时间；无法解析时返回 None"""
+    exp = _access_token_payload().get("exp")
     try:
-        return datetime.datetime.fromtimestamp(exp)
-    except (OverflowError, OSError, ValueError):
+        return datetime.datetime.fromtimestamp(float(exp))
+    except (TypeError, ValueError, OverflowError, OSError):
         return None
+
+
+def access_token_open_id() -> str:
+    """从腾讯文档 access_token 中解析 Open ID；无法解析时返回空字符串"""
+    sub = _access_token_payload().get("sub")
+    return sub if isinstance(sub, str) else ""
 
 
 def _option(section, option, default=""):
@@ -90,7 +100,6 @@ debug = _flag("Logger", "debug")
 ftfpath = _option("FTF", "ftfpath", r"{ftfpath}")
 client_id = _option("Docs", "client_id", r"{client_id}")
 access_token = _option("Docs", "access_token", r"{access_token}")
-open_id = _option("Docs", "open_id", r"{open_id}")
 
 feishu_app_id = _option("Feishu", "app_id")
 feishu_app_secret = _option("Feishu", "app_secret")
