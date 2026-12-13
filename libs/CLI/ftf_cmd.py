@@ -6,6 +6,7 @@ from cmd import Cmd
 from glob import glob
 from typing import IO, List
 from docx import Document
+from docx.oxml.ns import qn
 from docx.text.paragraph import Paragraph
 from time import sleep
 from colorama import Fore, init
@@ -24,10 +25,10 @@ from libs.Common.functions import log, choice, display_width, pad
 
 import os
 import re
-import json
 import hashlib
 import importlib
 import datetime
+import difflib
 import math
 import getpass
 import bcrypt
@@ -2853,6 +2854,7 @@ class FTFAdminCmd(FTFCmd):
         return []
 
     CLOUD_API = "https://docs.qq.com/openapi/drive/v2"
+    CLOUD_DOC_API = "https://docs.qq.com/openapi/doc/v3"
 
     def _access_token_status(self) -> tuple[str, bool]:
         """返回腾讯文档 access_token 的提醒信息与是否已过期"""
@@ -3022,53 +3024,249 @@ class FTFAdminCmd(FTFCmd):
             return [i for i in self.YEARS if i.startswith(text)]
         return []
 
-    CLOUD_MANIFEST = "cloud_manifest.json"
+    def _cloud_document_paragraphs(self, file_id: str) -> list[str]:
+        """读取云端文档正文段落，仅保留正文与表格中的文字"""
+        url = f"{self.CLOUD_DOC_API}/{file_id}"
+        response = requests.get(url, headers=self._cloud_headers())
+        response.raise_for_status()
+        result = response.json()
+        document = result.get("document")
+        if not isinstance(document, dict):
+            message = (
+                result.get("msg")
+                or result.get("message")
+                or "接口未返回文档内容"
+            )
+            raise Exception(f"读取云端文档内容失败: {message}")
 
-    def _load_cloud_manifest(self) -> dict:
-        if not os.path.exists(self.CLOUD_MANIFEST):
-            return {}
-        try:
-            with open(self.CLOUD_MANIFEST, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except (json.JSONDecodeError, OSError):
-            return {}
+        skipped = {
+            "TextBox",
+            "Header",
+            "Footer",
+            "Comment",
+            "Footnote",
+            "Endnote",
+        }
 
-    def _save_cloud_manifest(self, manifest: dict) -> None:
-        if not os.path.exists("logs"):
-            os.mkdir("logs")
-        with open(self.CLOUD_MANIFEST, "w", encoding="utf-8") as f:
-            json.dump(manifest, f, ensure_ascii=False, indent=2)
+        def collect_text(node: dict, parts: list[str]) -> None:
+            text = node.get("text")
+            if isinstance(text, str):
+                parts.append(text)
+            for child in node.get("children") or []:
+                if (
+                    isinstance(child, dict)
+                    and child.get("type") not in skipped
+                    and child.get("type") != "Paragraph"
+                ):
+                    collect_text(child, parts)
 
-    def _local_file_hash(self, path: str) -> str:
-        digest = hashlib.sha256()
-        with open(path, "rb") as f:
-            while chunk := f.read(8192):
-                digest.update(chunk)
-        return digest.hexdigest()
+        def collect_paragraphs(node: dict, paragraphs: list[str]) -> None:
+            if node.get("type") in skipped:
+                return
+            if node.get("type") == "Paragraph":
+                parts = []
+                collect_text(node, parts)
+                paragraphs.append("".join(parts))
+                return
+            for child in node.get("children") or []:
+                if isinstance(child, dict):
+                    collect_paragraphs(child, paragraphs)
+
+        paragraphs: list[str] = []
+        main_story = next(
+            (
+                child
+                for child in document.get("children") or []
+                if isinstance(child, dict) and child.get("type") == "MainStory"
+            ),
+            document,
+        )
+        collect_paragraphs(main_story, paragraphs)
+        return paragraphs
+
+    def _local_document_paragraphs(self, path: str) -> list[str]:
+        """读取本地文档正文段落，包含表格中的文字"""
+        document = Document(path)
+        paragraphs = []
+        for child in document.element.body.iterchildren():
+            if child.tag == qn("w:p"):
+                paragraphs.append(Paragraph(child, document).text)
+            elif child.tag == qn("w:tbl"):
+                for paragraph in child.iter(qn("w:p")):
+                    paragraphs.append(Paragraph(paragraph, document).text)
+        return paragraphs
+
+    @staticmethod
+    def _normalize_paragraphs(paragraphs: list[str]) -> list[str]:
+        """去除段落首尾空白并忽略空段落"""
+        normalized = []
+        for text in paragraphs:
+            if not isinstance(text, str):
+                continue
+            text = text.replace("\u00a0", " ").strip()
+            if text:
+                normalized.append(text)
+        return normalized
+
+    @staticmethod
+    def _paragraph_range(start: int, end: int) -> str:
+        """把段落切片转换为带段落号的文字"""
+        if end - start == 1:
+            return f"第{start + 1}段"
+        return f"第{start + 1}-{end}段"
+
+    @staticmethod
+    def _content_diff(local: list[str], cloud: list[str]) -> list[str]:
+        """返回带段落号的正文差异"""
+        lines = [f"本地{len(local)}段，云端{len(cloud)}段"]
+        matcher = difflib.SequenceMatcher(None, local, cloud)
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag == "equal":
+                continue
+            if tag == "replace" and i2 - i1 == j2 - j1:
+                for offset in range(i2 - i1):
+                    lines.append(f"第{i1 + offset + 1}段")
+                    lines.append(f"  - 本地：{local[i1 + offset]}")
+                    lines.append(f"  + 云端：{cloud[j1 + offset]}")
+            elif tag == "replace":
+                lines.append(
+                    f"{FTFAdminCmd._paragraph_range(i1, i2)}（本地） / "
+                    f"{FTFAdminCmd._paragraph_range(j1, j2)}（云端）"
+                )
+                for text in local[i1:i2]:
+                    lines.append(f"  - 本地：{text}")
+                for text in cloud[j1:j2]:
+                    lines.append(f"  + 云端：{text}")
+            elif tag == "delete":
+                for index in range(i1, i2):
+                    lines.append(f"第{index + 1}段（本地独有）")
+                    lines.append(f"  - 本地：{local[index]}")
+            else:
+                for index in range(j1, j2):
+                    lines.append(f"第{index + 1}段（云端新增）")
+                    lines.append(f"  + 云端：{cloud[index]}")
+        return lines
+
+    def _verify_documents(
+        self, cloud_files: dict[str, dict], local_files: dict[str, str]
+    ) -> tuple[list[tuple[str, str]], dict[str, list[str]], list[str]]:
+        """比较云端与本地文档正文，返回差异、详情与错误"""
+        differences = []
+        details = {}
+        errors = []
+        for title in natsorted(set(cloud_files) | set(local_files)):
+            cloud_item = cloud_files.get(title)
+            local_path = local_files.get(title)
+            if local_path is None:
+                differences.append((title, "云端新增（本地无）"))
+                continue
+            if cloud_item is None:
+                differences.append((title, "本地新增（云端无）"))
+                continue
+            try:
+                local_paragraphs = self._normalize_paragraphs(
+                    self._local_document_paragraphs(local_path)
+                )
+                cloud_paragraphs = self._normalize_paragraphs(
+                    self._cloud_document_paragraphs(cloud_item["ID"])
+                )
+            except Exception as e:
+                errors.append(f"{title}: 读取正文失败: {e}")
+                continue
+            if local_paragraphs == cloud_paragraphs:
+                continue
+            differences.append((title, "正文不一致"))
+            details[title] = self._content_diff(
+                local_paragraphs, cloud_paragraphs
+            )
+        return differences, details, errors
+
+    def _report_verify(
+        self,
+        label: str,
+        differences: list[tuple[str, str]],
+        details: dict[str, list[str]],
+        errors: list[str],
+        show_detail: bool,
+    ) -> None:
+        """输出正文校验结果"""
+        if differences:
+            message = (
+                f"{label}云端文件与本地文件正文校验发现"
+                f"{len(differences)}个文档有差异"
+            )
+            print(f"{self.color}{message}")
+            log(message, "warning", logfile_only=True)
+            for title, summary in differences:
+                print(f"{self.color}- {title}: {summary}")
+                log(f"- {title}: {summary}", "info", logfile_only=True)
+                if show_detail and title in details:
+                    for line in details[title]:
+                        print(f"{self.color}  {line}")
+                        log(f"  {line}", "info", logfile_only=True)
+        else:
+            message = f"{label}云端文件与本地文件正文校验完成，未发现差异"
+            print(f"{self.color}{message}")
+            log(message, "info", logfile_only=True)
+        if errors:
+            message = (
+                f"有{len(errors)}个文档正文读取失败，" "本次正文校验结果不完整"
+            )
+            print(f"{self.color}{message}")
+            log(message, "warning", logfile_only=True)
+            for error in errors:
+                print(f"{self.color}- {error}")
+                log(f"- {error}", "warning", logfile_only=True)
 
     def do_verify(self, args: str):
         """
-        校验《朝花夕拾协议》云端文件与本地文件是否一致。
+        校验《朝花夕拾协议》云端文件与本地文件正文是否一致。
 
-        语法：verify <year> [/reset] [/?]
-            year    指定要校验的年份。
-            /reset  忽略现有基线，按当前云端与本地状态重新建立基线。
-            /?      显示此帮助文档。
+        语法：verify <year>[/<document>] [/detail] [/?]
+            year                   指定要校验的年份。
+            year/<month>           只校验该月文档，例如 2026/6。
+            year/annual_summary    只校验该年度总结，例如 2026/annual_summary。
+            /detail                显示每篇文档的具体段落差异。
+            /?                     显示此帮助文档。
 
-        说明：受腾讯文档开放接口限制（导出接口每用户每天仅 9 次），本命令不会下载云端文件，
-        而是将当前云端状态（文档 ID、最后修改时间）与本地状态（文件哈希）同基线清单对比，
-        报告自基线建立以来发生变化的文件。
+        说明：正文比较调用腾讯文档 doc/v3 接口，只比较正文和表格文字；图片、样式、批注、页眉页脚不参与比较。
         """
-        if args.split(" ")[0] == "/?" or args == "":
+        tokens = args.split()
+        if not tokens or "/?" in tokens:
             print(self.color + self.do_verify.__doc__)
             return
-        parts = args.split(" ")
+        scope = tokens[0]
+        flags = set(tokens[1:])
+        unknown = flags - {"/detail"}
+        if unknown:
+            print(f"{self.color}无效的参数: {' '.join(natsorted(unknown))}")
+            return
+        show_detail = "/detail" in flags
+        parts = scope.split("/")
+        if len(parts) > 2 or not parts[0]:
+            print(f"{self.color}无效的文档范围: {scope}")
+            return
         year = parts[0]
-        reset = "/reset" in parts[1:]
         if year not in self.YEARS:
             print(f"{self.color}无效的年份: {year}")
             log(f"无效的年份: {year}", "warning", logfile_only=True)
             return
+        target = None
+        if len(parts) == 2:
+            part = parts[1]
+            if part == "annual_summary":
+                target = "年度总结"
+            elif part.isdigit() and 1 <= int(part) <= 12:
+                target = f"{int(part)}月"
+            else:
+                print(f"{self.color}无效的文档范围: {scope}")
+                return
+        if target is None:
+            label = f"{year}年"
+        elif target == "年度总结":
+            label = f"{year}年年度总结"
+        else:
+            label = f"{year}年{target}"
         if self._warn_access_token():
             return
         root_title = os.path.basename(ftfpath)
@@ -3108,113 +3306,47 @@ class FTFAdminCmd(FTFCmd):
             if name.startswith("~$"):
                 continue
             local_files[os.path.splitext(name)[0]] = path
-        current = {}
-        for title in set(cloud_files) | set(local_files):
-            entry = {}
-            if title in local_files:
-                entry["local_hash"] = self._local_file_hash(local_files[title])
-            if title in cloud_files:
-                entry["cloud_id"] = cloud_files[title].get("ID")
-                entry["cloud_last_modify"] = cloud_files[title].get(
-                    "lastModifyTime"
-                )
-            current[title] = entry
-        manifest = self._load_cloud_manifest()
-        if reset or year not in manifest:
-            manifest[year] = {
-                "baseline_time": int(datetime.datetime.now().timestamp()),
-                "files": current,
+
+        if target:
+            cloud_files = {
+                title: item
+                for title, item in cloud_files.items()
+                if title == target
             }
-            self._save_cloud_manifest(manifest)
-            if reset:
-                print(
-                    f"{self.color}已按当前云端与本地状态重新建立{year}年的校验基线，本次不做差异判定"
-                )
-                log(
-                    f"已按当前云端与本地状态重新建立{year}年的校验基线，本次不做差异判定",
-                    "info",
-                    logfile_only=True,
-                )
-            else:
-                print(
-                    f"{self.color}未找到{year}年的校验基线，已按当前云端与本地状态建立基线，本次不做差异判定"
-                )
-                log(
-                    f"未找到{year}年的校验基线，已按当前云端与本地状态建立基线，本次不做差异判定",
-                    "info",
-                    logfile_only=True,
-                )
-            return
-        baseline = manifest[year].get("files", {})
-        differences = []
-        for title in natsorted(set(baseline) | set(current)):
-            base = baseline.get(title)
-            has_local = title in local_files
-            has_cloud = title in cloud_files
-            if base is None:
-                if has_local and has_cloud:
-                    differences.append(f"{title}: 本地与云端均新增")
-                elif has_local:
-                    differences.append(f"{title}: 本地新增（云端无）")
-                else:
-                    differences.append(f"{title}: 云端新增（本地无）")
-                continue
-            base_has_local = "local_hash" in base
-            base_has_cloud = "cloud_id" in base
-            if not has_local and not has_cloud:
-                differences.append(f"{title}: 云端与本地均已不存在")
-                continue
-            if base_has_local and not has_local:
-                differences.append(f"{title}: 本地文件缺失")
-            elif not base_has_local and has_local:
-                differences.append(f"{title}: 本地新增文件")
-            elif (
-                base_has_local
-                and has_local
-                and base.get("local_hash") != current[title].get("local_hash")
-            ):
-                differences.append(f"{title}: 本地文件内容已改动")
-            if base_has_cloud and not has_cloud:
-                differences.append(f"{title}: 云端文件缺失")
-            elif not base_has_cloud and has_cloud:
-                differences.append(f"{title}: 云端新增文件")
-            elif base_has_cloud and has_cloud:
-                if base.get("cloud_id") != current[title].get("cloud_id"):
-                    differences.append(
-                        f"{title}: 云端文件已被替换（fileID 变化）"
-                    )
-                elif base.get("cloud_last_modify") != current[title].get(
-                    "cloud_last_modify"
-                ):
-                    differences.append(f"{title}: 云端文件内容已改动")
-        if not differences:
-            print(
-                f"{self.color}{year}年云端文件与本地文件校验完成，未发现不一致"
-            )
-            log(
-                f"{year}年云端文件与本地文件校验完成，未发现不一致",
-                "info",
-                logfile_only=True,
-            )
-        else:
-            print(
-                f"{self.color}{year}年云端文件与本地文件校验完成，共发现{len(differences)}处不一致："
-            )
-            log(
-                f"{year}年云端文件与本地文件校验完成，共发现{len(differences)}处不一致",
-                "warning",
-                logfile_only=True,
-            )
-            for difference in differences:
-                print(f"{self.color}- {difference}")
-                log(f"- {difference}", "info", logfile_only=True)
+            local_files = {
+                title: path
+                for title, path in local_files.items()
+                if title == target
+            }
+            if not cloud_files and not local_files:
+                message = f"{label}在本地与云端均不存在"
+                print(f"{self.color}{message}")
+                log(message, "warning", logfile_only=True)
+                return
+
+        differences, details, errors = self._verify_documents(
+            cloud_files, local_files
+        )
+        self._report_verify(label, differences, details, errors, show_detail)
 
     def complete_verify(
         self, text: str, line: str, begidx: int, endidx: int
     ) -> list[str]:
-        if line.startswith("verify "):
-            return [i for i in self.YEARS if i.startswith(text)]
-        return []
+        if not line.startswith("verify "):
+            return []
+        if text.startswith("/"):
+            return [i for i in ["/detail", "/?"] if i.startswith(text)]
+        if "/" in text:
+            year_part = text.split("/")[0]
+            if year_part not in self.YEARS:
+                return []
+            months = [f"{year_part}/{i}" for i in range(1, 13)]
+            return [
+                i
+                for i in months + [f"{year_part}/annual_summary"]
+                if i.startswith(text)
+            ]
+        return [i for i in self.YEARS if i.startswith(text)]
 
     def _cloud_create_folder(
         self, title: str, parent_id: str | None = None
@@ -3230,14 +3362,6 @@ class FTFAdminCmd(FTFCmd):
         result = response.json()
         self._check_cloud_result(result)
         return (result.get("data") or {}).get("ID")
-
-    def _cloud_file_metadata(self, file_id: str) -> dict:
-        url = f"{self.CLOUD_API}/files/{file_id}/metadata"
-        response = requests.get(url, headers=self._cloud_headers())
-        response.raise_for_status()
-        result = response.json()
-        self._check_cloud_result(result)
-        return result.get("data") or {}
 
     def _cloud_delete_file(self, file_id: str) -> None:
         url = f"{self.CLOUD_API}/files/{file_id}"
@@ -3328,8 +3452,6 @@ class FTFAdminCmd(FTFCmd):
     def _upload_local_document(
         self,
         document: str,
-        year: str,
-        title: str,
         local_path: str,
         year_id: str,
     ) -> bool:
@@ -3360,27 +3482,6 @@ class FTFAdminCmd(FTFCmd):
             log(f"上传{document}失败: {e}", "error", logfile_only=True)
             return False
         new_id = file_info.get("ID")
-        new_last_modify = None
-        try:
-            for item in self._cloud_list_folder(year_id):
-                if item.get("ID") == new_id:
-                    new_last_modify = item.get("lastModifyTime")
-                    break
-            if new_last_modify is None:
-                new_last_modify = self._cloud_file_metadata(new_id).get(
-                    "lastModifyTime"
-                )
-        except Exception as e:
-            log(f"获取云端文档信息失败: {e}", "error", logfile_only=True)
-        manifest = self._load_cloud_manifest()
-        if year in manifest:
-            entry = {"local_hash": self._local_file_hash(local_path)}
-            if new_id:
-                entry["cloud_id"] = new_id
-            if new_last_modify is not None:
-                entry["cloud_last_modify"] = new_last_modify
-            manifest[year]["files"][title] = entry
-            self._save_cloud_manifest(manifest)
         print(f"{self.color}已将{document}上传到云端（文档ID: {new_id}）")
         log(
             f"已将{document}上传到云端（文档ID: {new_id}）",
@@ -3536,8 +3637,6 @@ class FTFAdminCmd(FTFCmd):
                 continue
             if self._upload_local_document(
                 doc["document"],
-                doc["year"],
-                doc["title"],
                 doc["local_path"],
                 year_ids[doc["year"]],
             ):

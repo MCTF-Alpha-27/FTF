@@ -259,7 +259,10 @@ class TerminalAPI:
         return self.call("listfiles", *args, answer=answer)
 
     def verify(self, *args: Any, answer: bool | None = None) -> CommandResult:
-        """校验云端文件与本地文件是否一致（创始人命令）。语法：verify <year> [/reset]"""
+        """校验云端文件与本地文件正文是否一致（创始人命令）
+
+        语法：verify <year>[/<month|annual_summary>] [/detail]
+        """
         return self.call("verify", *args, answer=answer)
 
     def upload(self, *args: Any, answer: bool | None = None) -> CommandResult:

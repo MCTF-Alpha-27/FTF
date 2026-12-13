@@ -59,6 +59,9 @@ SYSTEM_PROMPT = """你是《朝花夕拾协议》终端的助手。
 - “2025年有哪些新事物” → list_new_things，year="2025"。
 - “2025年3月有哪些重大事件” → list_new_things，year="2025"，month=3。
 - “校验2023年云端文件” → verify_cloud，year="2023"。
+- “看看2026年6月云端与本地哪里不同” → verify_cloud，year="2026"，document="6"，detail=true。
+- “详细核对2026年年度总结” → verify_cloud，year="2026"，
+  document="annual_summary"，detail=true。
 - “检查2023年文档格式” → check_documents，years="2023"。
 - “2023年云端有哪些文件” → list_cloud_files，year="2023"。
 - “把2026年10月和11月上传到云端” → upload_document，documents=["2026/10", "2026/11"]。
@@ -722,7 +725,17 @@ def _build_verify(args: dict[str, Any]) -> str:
     year = str(args["year"]).strip()
     if not re.fullmatch(r"\d{4}", year):
         raise ValueError("year 必须是四位年份，例如 2025")
-    return f"verify {year}" + (" /reset" if args.get("reset") else "")
+    scope = year
+    document = args.get("document")
+    if document is not None:
+        document = str(document).strip()
+        if document == "annual_summary":
+            scope = f"{year}/annual_summary"
+        elif document.isdigit() and 1 <= int(document) <= 12:
+            scope = f"{year}/{int(document)}"
+        else:
+            raise ValueError("document 必须是 1 到 12 的月份或 annual_summary")
+    return f"verify {scope}" + (" /detail" if args.get("detail") else "")
 
 
 def _build_upload(args: dict[str, Any]) -> str:
@@ -965,10 +978,11 @@ TOOLS: dict[str, Tool] = {
     "verify_cloud": Tool(
         name="verify_cloud",
         description=(
-            "校验指定年份的本地文件与云端文件是否一致，会访问云端"
+            "校验指定年份的本地文件与云端文件正文是否一致，会访问云端"
             "（创始人命令，需要人工确认）。"
             "用户说“校验/核对云端文件”“云端文件是否一致”时用它，"
             "不要改用 check_documents 或 list_cloud_files。"
+            "默认只列出有差异的文档；用户要看具体段落差异时传 detail=true。"
         ),
         parameters={
             "type": "object",
@@ -977,9 +991,16 @@ TOOLS: dict[str, Tool] = {
                     "type": "string",
                     "description": "四位年份，例如 2025",
                 },
-                "reset": {
+                "document": {
+                    "type": "string",
+                    "description": (
+                        "可选，只校验单个文档："
+                        "1 到 12 的月份，或 annual_summary"
+                    ),
+                },
+                "detail": {
                     "type": "boolean",
-                    "description": "是否忽略现有基线并重新建立基线，默认 false",
+                    "description": "是否显示具体段落差异",
                 },
             },
             "required": ["year"],
