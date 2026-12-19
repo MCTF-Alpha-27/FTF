@@ -1194,14 +1194,99 @@ class FTFCmd(Cmd):
             ]
         return []
 
+    @staticmethod
+    def _split_top_level(text: str, separator: str) -> list[str]:
+        """按顶层分隔符拆分文本，忽略括号、书名号与引号内的内容"""
+        parts = []
+        current = []
+        depth = 0
+        opening = "（(《“"
+        closing = "）)》”"
+        for char in text:
+            if char in opening:
+                depth += 1
+            elif char in closing:
+                depth = max(0, depth - 1)
+            if char == separator and depth == 0:
+                parts.append("".join(current))
+                current = []
+            else:
+                current.append(char)
+        parts.append("".join(current))
+        return parts
+
+    @classmethod
+    def _parse_positioning_objects(
+        cls, text: str
+    ) -> tuple[list[str], list[str]]:
+        """解析定位物，返回合法定位物与格式问题列表"""
+        objects = []
+        issues = []
+        for category in cls._split_top_level(text, "，"):
+            if not category:
+                issues.append("存在空的定位物类别")
+                continue
+            matched = re.match(
+                r"^(?P<items>.+)等(?P<category>[^，、]+类)$", category
+            )
+            if not matched:
+                issues.append(f"类别“{category}”应以“等X类”结尾")
+                continue
+            category_name = matched.group("category")
+            for part in cls._split_top_level(matched.group("items"), "、"):
+                if not part:
+                    issues.append(f"类别“等{category_name}”中存在多余的分隔符")
+                    continue
+                item_match = re.match(
+                    r"^(?P<name>.+?)（(?P<strength>强|弱)）"
+                    r"(?P<reuse>（复用）)?$",
+                    part,
+                )
+                if not item_match:
+                    issues.append(f"定位物“{part}”应以“（强）”或“（弱）”结尾")
+                    continue
+                name = item_match.group("name")
+                if re.search(r"（(?:强|弱)）", name):
+                    issues.append(f"定位物“{part}”之间缺少顿号")
+                    continue
+                if "（复用）" in name:
+                    issues.append(
+                        f"定位物“{part}”中的“（复用）”应紧跟在" "强度标注之后"
+                    )
+                    continue
+                objects.append(part)
+        return objects, issues
+
     def _check_annual_summary(self, paragraphs: List[Paragraph], year: str):
         line = 0
         normal_period_start = False
         combined_period_start = False
+        period_section = ""
         positioning_objects = []
         irregularity_count = 0
+        last_newthing_month = 0
+        last_period_month = 0
+        last_combined_end = 0
+
+        def report(message: str) -> None:
+            nonlocal irregularity_count
+            print(f"{self.color}{message}")
+            log(message, "info", logfile_only=True)
+            irregularity_count += 1
+
         for paragraph in paragraphs:
             line += 1
+            if paragraph.text == "":
+                next_text = (
+                    paragraphs[line].text if line < len(paragraphs) else ""
+                )
+                if not next_text.startswith(
+                    ("其中，共有", "以及", "年主题曲：")
+                ):
+                    report(
+                        f"{year}年年度总结第{line}个段落: "
+                        "空行位置异常，请更正"
+                    )
             if line == 1 and paragraph.text != "年度总结":
                 print(
                     f"{self.color}{year}年年度总结第{line}个段落: 标题不规范（应为“年度总结”），请更正"
@@ -1269,118 +1354,89 @@ class FTFCmd(Cmd):
                     logfile_only=True,
                 )
                 irregularity_count += 1
-            if (
-                paragraph.text != ""
-                and paragraph.text[0].isdigit()
-                and paragraph.text[1] == "月"
-            ):
-                if int(paragraph.text[0]) < 1 or int(paragraph.text[0]) > 12:
-                    print(
-                        f"{self.color}{year}年年度总结第{line}个段落: 月份异常（月份应为1到12的数字），请更正"
+            month_match = re.match(r"^(\d{1,2})月", paragraph.text)
+            if paragraph.text != "" and month_match:
+                month_number = int(month_match.group(1))
+                if month_number < 1 or month_number > 12:
+                    report(
+                        f"{year}年年度总结第{line}个段落: "
+                        "月份异常（月份应为1到12的数字），请更正"
                     )
-                    log(
-                        f"{year}年年度总结第{line}个段落: 月份异常（月份应为1到12的数字），请更正",
-                        "info",
-                        logfile_only=True,
-                    )
-                    irregularity_count += 1
                 if not paragraph.text.endswith("："):
-                    print(
-                        f"{self.color}{year}年年度总结第{line}个段落: 缺少冒号，请更正"
-                    )
-                    log(
-                        f"{year}年年度总结第{line}个段落: 缺少冒号，请更正",
-                        "info",
-                        logfile_only=True,
-                    )
-                    irregularity_count += 1
+                    report(f"{year}年年度总结第{line}个段落: 缺少冒号，请更正")
                 if (
                     not re.search(r"共\d+个", paragraph.text)
                     and not normal_period_start
                     and not combined_period_start
                 ):
-                    print(
-                        f"{self.color}{year}年年度总结第{line}个段落: 缺少新事物（或重大事件）的数量统计（应包含“共X个”字样），请更正"
+                    report(
+                        f"{year}年年度总结第{line}个段落: "
+                        "缺少新事物（或重大事件）的数量统计"
+                        "（应包含“共X个”字样），请更正"
                     )
-                    log(
-                        f"{year}年年度总结第{line}个段落: 缺少新事物（或重大事件）的数量统计（应包含“共X个”字样），请更正",
-                        "info",
-                        logfile_only=True,
-                    )
-                    irregularity_count += 1
+                if not normal_period_start and not combined_period_start:
+                    if (
+                        paragraph.text.endswith("：")
+                        and re.search(r"共\d+个", paragraph.text)
+                        and not re.fullmatch(
+                            r"\d{1,2}月（共\d+个）：", paragraph.text
+                        )
+                    ):
+                        report(
+                            f"{year}年年度总结第{line}个段落: "
+                            "月份标题格式不规范"
+                            "（应为“M月（共N个）：”），请更正"
+                        )
+                    if month_number != last_newthing_month + 1:
+                        report(
+                            f"{year}年年度总结第{line}个段落: "
+                            "月份顺序异常"
+                            "（应从1月起逐月递增，不重复、不缺失），"
+                            "请更正"
+                        )
+                    last_newthing_month = month_number
             if paragraph.text.startswith("其中，共有"):
                 normal_period_start = True
                 if paragraphs[line - 2].text != "":
-                    print(
-                        f"{self.color}{year}年年度总结第{line}个段落: 未空行，请更正"
-                    )
-                    log(
-                        f"{year}年年度总结第{line}个段落: 未空行，请更正",
-                        "info",
-                        logfile_only=True,
-                    )
-                    irregularity_count += 1
+                    report(f"{year}年年度总结第{line}个段落: 未空行，请更正")
                 if not re.search(r"(\d+)个常规“时期”", paragraph.text):
-                    print(
-                        f"{self.color}{year}年年度总结第{line}个段落: 未统计常规“时期”数量，请更正"
+                    report(
+                        f"{year}年年度总结第{line}个段落: "
+                        "未统计常规“时期”数量，请更正"
                     )
-                    log(
-                        f"{year}年年度总结第{line}个段落: 未统计常规“时期”数量，请更正",
-                        "info",
-                        logfile_only=True,
+                elif not re.fullmatch(
+                    r"其中，共有\d+个常规“时期”（\d+个强“时期”"
+                    r"(?:，\d+个弱“时期”)?）：",
+                    paragraph.text,
+                ):
+                    report(
+                        f"{year}年年度总结第{line}个段落: "
+                        "常规“时期”统计标题格式不规范，请更正"
                     )
-                    irregularity_count += 1
-            if "定位物" in paragraph.text:
-                obj = (
-                    re.sub(
-                        r"等.*?类", "|", paragraph.text.split("定位物：")[-1]
-                    )
-                    .replace("、", "|")
-                    .split("|")
-                )
-                for i in obj:
-                    if i != "":
-                        positioning_objects.append(
-                            i if not i.startswith("，") else i[1:]
-                        )
             if (
-                paragraph.text != ""
-                and paragraph.text[0].isdigit()
-                and paragraph.text[1] == "月"
+                re.match(r"^\d{1,2}月", paragraph.text)
                 and "称为" not in paragraph.text
                 and normal_period_start
             ):
-                print(
-                    f"{self.color}{year}年年度总结第{line}个段落: 缺少月份命名，请更正"
-                )
-                log(
-                    f"{year}年年度总结第{line}个段落: 缺少月份命名，请更正",
-                    "info",
-                    logfile_only=True,
-                )
-                irregularity_count += 1
+                report(f"{year}年年度总结第{line}个段落: 缺少月份命名，请更正")
             if paragraph.text.startswith("以及"):
                 combined_period_start = True
                 if paragraphs[line - 2].text != "":
-                    print(
-                        f"{self.color}{year}年年度总结第{line}个段落: 未空行，请更正"
-                    )
-                    log(
-                        f"{year}年年度总结第{line}个段落: 未空行，请更正",
-                        "info",
-                        logfile_only=True,
-                    )
-                    irregularity_count += 1
+                    report(f"{year}年年度总结第{line}个段落: 未空行，请更正")
                 if not re.search(r"(\d+)个合称“时期”", paragraph.text):
-                    print(
-                        f"{self.color}{year}年年度总结第{line}个段落: 未统计合称“时期”数量，请更正"
+                    report(
+                        f"{year}年年度总结第{line}个段落: "
+                        "未统计合称“时期”数量，请更正"
                     )
-                    log(
-                        f"{year}年年度总结第{line}个段落: 未统计合称“时期”数量，请更正",
-                        "info",
-                        logfile_only=True,
+                elif not re.fullmatch(
+                    r"以及\d+个合称“时期”（\d+个强“时期”"
+                    r"(?:，\d+个弱“时期”)?）：",
+                    paragraph.text,
+                ):
+                    report(
+                        f"{year}年年度总结第{line}个段落: "
+                        "合称“时期”统计标题格式不规范，请更正"
                     )
-                    irregularity_count += 1
             if (
                 paragraph.text.startswith("年主题曲")
                 and paragraphs[line - 2].text != ""
@@ -1394,6 +1450,133 @@ class FTFCmd(Cmd):
                     logfile_only=True,
                 )
                 irregularity_count += 1
+            text = paragraph.text
+            if text.startswith("其中，共有"):
+                period_section = "normal"
+            elif text.startswith("以及"):
+                period_section = "combined"
+            elif text.startswith(("年主题曲：", "年文章：", "年度评估：")):
+                period_section = ""
+            elif period_section and text != "":
+                if period_section == "normal":
+                    period_month = re.fullmatch(
+                        r"(\d{1,2})月（根据影响力评估，"
+                        r"决定将\1月称为“(.+?)时期”）：",
+                        text,
+                    )
+                    if period_month:
+                        period_month_number = int(period_month.group(1))
+                        if period_month_number <= last_period_month:
+                            report(
+                                f"{year}年年度总结第{line}个段落: "
+                                "时期月份顺序异常"
+                                "（应递增且不重复），请更正"
+                            )
+                        last_period_month = period_month_number
+                    elif re.match(r"^\d{1,2}月", text):
+                        if "称为" in text:
+                            report(
+                                f"{year}年年度总结第{line}个段落: "
+                                "时期月份标题格式不规范"
+                                "（应为“M月（根据影响力评估，决定将M月"
+                                "称为“X时期”）：”），请更正"
+                            )
+                    else:
+                        regular_period = re.fullmatch(
+                            r"(.+?时期)（(强|弱)），定位物：(.+)", text
+                        )
+                        if not regular_period:
+                            report(
+                                f"{year}年年度总结第{line}个段落: "
+                                "常规“时期”格式不规范"
+                                "（应为“X时期（强/弱），定位物：...”），"
+                                "请更正"
+                            )
+                        else:
+                            if re.match(r"^\d+\s*[.、．]", text):
+                                report(
+                                    f"{year}年年度总结第{line}个段落: "
+                                    "不应手动输入编号，请更正"
+                                )
+                            if (
+                                paragraph._p.pPr is None
+                                or paragraph._p.pPr.numPr is None
+                            ):
+                                report(
+                                    f"{year}年年度总结第{line}个段落: "
+                                    "缺少自动编号，请更正"
+                                )
+                            objects, issues = self._parse_positioning_objects(
+                                regular_period.group(3)
+                            )
+                            positioning_objects.extend(objects)
+                            for issue in issues:
+                                report(
+                                    f"{year}年年度总结第{line}个段落: "
+                                    f"定位物格式不规范（{issue}），请更正"
+                                )
+                else:
+                    combined_period = re.fullmatch(
+                        r"(\d{1,2})~(\d{1,2})月："
+                        r"(.+?时期)（(强|弱)(完全|半|非)复合“时期”），"
+                        r"定位物：(.+)",
+                        text,
+                    )
+                    if not combined_period:
+                        report(
+                            f"{year}年年度总结第{line}个段落: "
+                            "合称“时期”格式不规范"
+                            "（应为“M~N月：X时期（强/弱＋完全/半/非"
+                            "复合“时期”），定位物：...”），请更正"
+                        )
+                    else:
+                        start_month = int(combined_period.group(1))
+                        end_month = int(combined_period.group(2))
+                        if not 1 <= start_month <= end_month <= 12:
+                            report(
+                                f"{year}年年度总结第{line}个段落: "
+                                "合称“时期”月份范围异常"
+                                "（应为1~12且起始月不大于结束月），"
+                                "请更正"
+                            )
+                        else:
+                            if start_month <= last_combined_end:
+                                report(
+                                    f"{year}年年度总结第{line}个段落: "
+                                    "合称“时期”月份顺序异常"
+                                    "（应递增且不重叠），请更正"
+                                )
+                            last_combined_end = end_month
+                        if re.match(r"^\d+\s*[.、．]", text):
+                            report(
+                                f"{year}年年度总结第{line}个段落: "
+                                "不应手动输入编号，请更正"
+                            )
+                        if (
+                            paragraph._p.pPr is None
+                            or paragraph._p.pPr.numPr is None
+                        ):
+                            report(
+                                f"{year}年年度总结第{line}个段落: "
+                                "缺少自动编号，请更正"
+                            )
+                        objects, issues = self._parse_positioning_objects(
+                            combined_period.group(6)
+                        )
+                        positioning_objects.extend(objects)
+                        for issue in issues:
+                            report(
+                                f"{year}年年度总结第{line}个段落: "
+                                f"定位物格式不规范（{issue}），请更正"
+                            )
+        if not normal_period_start:
+            report(f"{year}年年度总结: 缺少常规“时期”部分，请更正")
+        if not combined_period_start:
+            report(f"{year}年年度总结: 缺少合称“时期”部分，请更正")
+        if last_newthing_month < 12:
+            report(
+                f"{year}年年度总结: 月份标题应从1月连续排列至12月，" "请更正"
+            )
         if "年主题曲：" not in str([p.text for p in paragraphs]):
             print(
                 f"{self.color}{year}年年度总结: 缺少年主题曲部分（若没有也请标记为“无”），请更正"
@@ -2778,6 +2961,7 @@ class FTFAdminCmd(FTFCmd):
         if line == "" or line.isspace():
             return
         if not self._founder_only(line):
+            os.system("color 0c")
             return super().onecmd(line)
         c = choice(
             "YN",
@@ -3048,7 +3232,16 @@ class FTFAdminCmd(FTFCmd):
             "Endnote",
         }
 
+        def is_field_code(node: dict) -> bool:
+            meta = node.get("meta")
+            if not isinstance(meta, dict):
+                return False
+            field = meta.get("field")
+            return isinstance(field, dict) and field.get("type") == "code"
+
         def collect_text(node: dict, parts: list[str]) -> None:
+            if is_field_code(node):
+                return
             text = node.get("text")
             if isinstance(text, str):
                 parts.append(text)
