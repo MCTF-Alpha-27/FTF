@@ -1656,14 +1656,14 @@ class FTFCmd(Cmd):
         for obj in positioning_objects:
             isreuse = False
             for y in self.YEARS:
-                if y == year:
+                if y >= year:
                     continue
-                annual_summary_doc = Document(
-                    os.path.join(ftfpath, y, "年度总结.docx")
-                )
+                annual_summary_path = os.path.join(ftfpath, y, "年度总结.docx")
+                if not os.path.exists(annual_summary_path):
+                    continue
+                annual_summary_doc = Document(annual_summary_path)
                 if (
-                    year > y
-                    and obj.split("（")[0]
+                    obj.split("（")[0]
                     in str([p.text for p in annual_summary_doc.paragraphs])
                     and "（复用）" not in obj
                 ):
