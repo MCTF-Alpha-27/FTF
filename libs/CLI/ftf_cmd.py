@@ -1387,12 +1387,10 @@ class FTFCmd(Cmd):
                             "月份标题格式不规范"
                             "（应为“M月（共N个）：”），请更正"
                         )
-                    if month_number != last_newthing_month + 1:
+                    if month_number <= last_newthing_month:
                         report(
                             f"{year}年年度总结第{line}个段落: "
-                            "月份顺序异常"
-                            "（应从1月起逐月递增，不重复、不缺失），"
-                            "请更正"
+                            "月份顺序异常（应递增且不重复），请更正"
                         )
                     last_newthing_month = month_number
             if paragraph.text.startswith("其中，共有"):
@@ -1573,10 +1571,6 @@ class FTFCmd(Cmd):
             report(f"{year}年年度总结: 缺少常规“时期”部分，请更正")
         if not combined_period_start:
             report(f"{year}年年度总结: 缺少合称“时期”部分，请更正")
-        if last_newthing_month < 12:
-            report(
-                f"{year}年年度总结: 月份标题应从1月连续排列至12月，" "请更正"
-            )
         if "年主题曲：" not in str([p.text for p in paragraphs]):
             print(
                 f"{self.color}{year}年年度总结: 缺少年主题曲部分（若没有也请标记为“无”），请更正"
